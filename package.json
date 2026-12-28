@@ -5,7 +5,8 @@
   "type": "module",
   "main": "src/server.js",
   "scripts": {
-    "build": "npx prisma generate && npx prisma validate",
+    "postinstall": "prisma generate",
+    "build": "prisma generate && prisma validate",
     "start": "node src/server.js",
     "dev": "node --watch src/server.js",
     "test": "node --test tests/**/*.test.js",
@@ -30,11 +31,11 @@
     "multer": "^1.4.5-lts.2",
     "nodemailer": "^6.10.1",
     "pg": "^8.23.1",
+    "prisma": "^7.10.1",
     "rate-limit-redis": "^4.2.0",
     "zod": "^3.24.2"
   },
   "devDependencies": {
-    "prisma": "^7.10.1",
     "supertest": "^7.1.0"
   }
 }
