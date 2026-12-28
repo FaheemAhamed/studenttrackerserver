@@ -3,6 +3,7 @@ import cors from 'cors';
 import helmet from 'helmet';
 import { env } from './config/env.js';
 import routes from './routes/index.js';
+import { healthCheckHandler } from './routes/health.js';
 import { createRateLimiter } from './middlewares/rate-limit.middleware.js';
 import { notFoundMiddleware } from './middlewares/not-found.middleware.js';
 import { errorMiddleware } from './middlewares/error.middleware.js';
@@ -24,6 +25,8 @@ export function createApp() {
 
   app.use(express.json({ limit: '2mb' }));
   app.use(express.urlencoded({ extended: true, limit: '2mb' }));
+
+  app.get('/health', healthCheckHandler);
 
   app.use(
     '/api',

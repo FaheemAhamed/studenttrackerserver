@@ -1,9 +1,5 @@
 import { Router } from 'express';
-import { prisma } from '../config/prisma.js';
-import { redis } from '../config/redis.js';
-import { HTTP_STATUS } from '../constants/httpStatus.js';
-import { ApiResponse } from '../utils/ApiResponse.js';
-
+import { healthCheckHandler } from './health.js';
 import authRoutes from '../modules/auth/auth.routes.js';
 import userRoutes from '../modules/users/user.routes.js';
 import studentRoutes from '../modules/students/student.routes.js';
@@ -25,22 +21,7 @@ import auditRoutes from '../modules/audit/audit.routes.js';
 
 const router = Router();
 
-router.get('/health', async (_req, res) => {
-  let dbStatus = 'disconnected';
-  try {
-    await prisma.$queryRaw`SELECT 1`;
-    dbStatus = 'connected';
-  } catch {
-    dbStatus = 'error';
-  }
-
-  return ApiResponse.success(res, HTTP_STATUS.OK, 'Edvance API healthy', {
-    uptimeSeconds: Math.floor(process.uptime()),
-    database: dbStatus,
-    redis: redis.status,
-    timestamp: new Date().toISOString(),
-  });
-});
+router.get('/health', healthCheckHandler);
 
 router.use('/auth', authRoutes);
 router.use('/users', userRoutes);
