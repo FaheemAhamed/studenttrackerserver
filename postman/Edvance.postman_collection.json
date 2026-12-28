@@ -1,0 +1,66 @@
+{
+  "info": {
+    "name": "Edvance Backend API",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://localhost:5000/api/v1" },
+    { "key": "accessToken", "value": "" }
+  ],
+  "item": [
+    {
+      "name": "Health Check",
+      "request": {
+        "method": "GET",
+        "url": "{{baseUrl}}/health"
+      }
+    },
+    {
+      "name": "Auth - Login",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "url": "{{baseUrl}}/auth/login",
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"email\": \"admin@edvance.edu\",\n  \"password\": \"Edvance@2026\"\n}"
+        }
+      }
+    },
+    {
+      "name": "Auth - Register Mentor",
+      "request": {
+        "method": "POST",
+        "header": [{ "key": "Content-Type", "value": "application/json" }],
+        "url": "{{baseUrl}}/auth/register/mentor",
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"fullName\": \"Ananya Deshmukh\",\n  \"employeeId\": \"EMP042\",\n  \"email\": \"ananya.deshmukh@edvance.edu\",\n  \"phone\": \"9876543210\",\n  \"qualification\": \"M.Tech CSE\",\n  \"yearsOfExperience\": 6.5,\n  \"skills\": [\"React\", \"Node.js\"],\n  \"password\": \"Edvance@2026\",\n  \"confirmPassword\": \"Edvance@2026\"\n}"
+        }
+      }
+    },
+    {
+      "name": "Admin - Dashboard Analytics",
+      "request": {
+        "method": "GET",
+        "header": [{ "key": "Authorization", "value": "Bearer {{accessToken}}" }],
+        "url": "{{baseUrl}}/admin/dashboard?range=30d"
+      }
+    },
+    {
+      "name": "Students - Create / Associate",
+      "request": {
+        "method": "POST",
+        "header": [
+          { "key": "Authorization", "value": "Bearer {{accessToken}}" },
+          { "key": "Content-Type", "value": "application/json" }
+        ],
+        "url": "{{baseUrl}}/students",
+        "body": {
+          "mode": "raw",
+          "raw": "{\n  \"fullName\": \"Aarav Patel\",\n  \"email\": \"aarav.patel@student.edvance.edu\",\n  \"phone\": \"9819010011\",\n  \"college\": \"NIT Surathkal\",\n  \"degree\": \"B.Tech\",\n  \"branch\": \"Computer Science\",\n  \"graduationYear\": 2027,\n  \"skills\": [\"React\", \"TypeScript\"]\n}"
+        }
+      }
+    }
+  ]
+}
