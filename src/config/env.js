@@ -3,6 +3,38 @@ import { z } from 'zod';
 
 dotenv.config();
 
+const clientUrlListSchema = z
+  .string()
+  .min(1, 'CLIENT_URL is required')
+  .transform((val, ctx) => {
+    const origins = val
+      .split(',')
+      .map((item) => item.trim().replace(/\/+$/, ''))
+      .filter(Boolean);
+
+    if (origins.length === 0) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: 'CLIENT_URL must contain at least one valid URL',
+      });
+      return z.NEVER;
+    }
+
+    for (const origin of origins) {
+      try {
+        new URL(origin);
+      } catch {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: `CLIENT_URL contains invalid URL: ${origin}`,
+        });
+        return z.NEVER;
+      }
+    }
+
+    return origins;
+  });
+
 const envSchema = z.object({
   PORT: z.coerce.number().int().positive().default(5000),
   NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
@@ -15,7 +47,7 @@ const envSchema = z.object({
   CLOUDINARY_CLOUD_NAME: z.string().min(1, 'CLOUDINARY_CLOUD_NAME is required'),
   CLOUDINARY_API_KEY: z.string().min(1, 'CLOUDINARY_API_KEY is required'),
   CLOUDINARY_API_SECRET: z.string().min(1, 'CLOUDINARY_API_SECRET is required'),
-  CLIENT_URL: z.string().url('CLIENT_URL must be a valid URL'),
+  CLIENT_URL: clientUrlListSchema,
   SMTP_HOST: z.string().optional().default(''),
   SMTP_PORT: z.coerce.number().int().positive().optional().default(587),
   SMTP_USER: z.string().optional().default(''),
@@ -32,4 +64,8 @@ if (!parsed.success) {
   throw new Error(`Invalid environment configuration: ${details}`);
 }
 
-export const env = Object.freeze(parsed.data);
+export const env = Object.freeze({
+  ...parsed.data,
+  CLIENT_URLS: Object.freeze(parsed.data.CLIENT_URL),
+  CLIENT_URL: parsed.data.CLIENT_URL[0],
+});
