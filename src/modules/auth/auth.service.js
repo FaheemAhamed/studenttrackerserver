@@ -17,8 +17,9 @@ import {
 } from '../../utils/generateToken.js';
 import { recordSecurityEvent } from '../security/security.service.js';
 import { recordAuditLog } from '../audit/audit.service.js';
+import { invalidateAuthUserCache } from '../../middlewares/authenticate.middleware.js';
 
-const BCRYPT_ROUNDS = 12;
+const BCRYPT_ROUNDS = 10;
 const REFRESH_TTL_SECONDS = 7 * 24 * 60 * 60;
 const RESET_TTL_MINUTES = 30;
 
@@ -219,19 +220,40 @@ export async function login({ email, password }, meta = {}) {
   const accessToken = signAccessToken({ sub: user.id, role: user.role });
   const { jti, token: refreshToken } = signRefreshToken({ sub: user.id, role: user.role });
 
-  await storeRefreshSession(user.id, jti, refreshToken);
+  const cachedAuthUser = {
+    id: user.id,
+    email: user.email,
+    fullName: user.fullName,
+    role: user.role,
+    isActive: user.isActive,
+    mentorProfile: user.mentorProfile
+      ? {
+          id: user.mentorProfile.id,
+          employeeId: user.mentorProfile.employeeId,
+          photoUrl: user.mentorProfile.photoUrl,
+          approvalStatus: user.mentorProfile.approvalStatus,
+          isActive: user.mentorProfile.isActive,
+        }
+      : null,
+    studentProfile: user.studentProfile ? { id: user.studentProfile.id } : null,
+  };
 
-  await prisma.user.update({
-    where: { id: user.id },
-    data: { lastLoginAt: new Date() },
-  });
-
-  await recordSecurityEvent({
-    userId: user.id,
-    eventType: 'LOGIN_SUCCESS',
-    ipAddress: meta.ipAddress,
-    userAgent: meta.userAgent,
-  });
+  await Promise.all([
+    storeRefreshSession(user.id, jti, refreshToken),
+    redis.status === 'ready'
+      ? redis.set(`auth:user:${user.id}`, JSON.stringify(cachedAuthUser), 'EX', 60).catch(() => {})
+      : Promise.resolve(),
+    prisma.user.update({
+      where: { id: user.id },
+      data: { lastLoginAt: new Date() },
+    }),
+    recordSecurityEvent({
+      userId: user.id,
+      eventType: 'LOGIN_SUCCESS',
+      ipAddress: meta.ipAddress,
+      userAgent: meta.userAgent,
+    }),
+  ]);
 
   return {
     accessToken,
@@ -265,14 +287,15 @@ export async function refreshSession(refreshToken, meta = {}) {
   const newAccessToken = signAccessToken({ sub: user.id, role: user.role });
   const nextRefresh = signRefreshToken({ sub: user.id, role: user.role });
 
-  await storeRefreshSession(user.id, nextRefresh.jti, nextRefresh.token);
-
-  await recordSecurityEvent({
-    userId: user.id,
-    eventType: 'TOKEN_REFRESHED',
-    ipAddress: meta.ipAddress,
-    userAgent: meta.userAgent,
-  });
+  await Promise.all([
+    storeRefreshSession(user.id, nextRefresh.jti, nextRefresh.token),
+    recordSecurityEvent({
+      userId: user.id,
+      eventType: 'TOKEN_REFRESHED',
+      ipAddress: meta.ipAddress,
+      userAgent: meta.userAgent,
+    }),
+  ]);
 
   return {
     accessToken: newAccessToken,
@@ -281,27 +304,32 @@ export async function refreshSession(refreshToken, meta = {}) {
 }
 
 export async function logout({ userId, accessPayload, refreshToken }, meta = {}) {
+  const tasks = [
+    invalidateAuthUserCache(userId),
+    recordSecurityEvent({
+      userId,
+      eventType: 'LOGOUT',
+      ipAddress: meta.ipAddress,
+      userAgent: meta.userAgent,
+    }),
+  ];
+
   if (redis.status === 'ready') {
     if (accessPayload?.jti && accessPayload?.exp) {
       const ttl = Math.max(1, accessPayload.exp - Math.floor(Date.now() / 1000));
-      await redis.set(`bl:access:${accessPayload.jti}`, '1', 'EX', ttl);
+      tasks.push(redis.set(`bl:access:${accessPayload.jti}`, '1', 'EX', ttl));
     }
     if (refreshToken) {
       try {
         const decoded = verifyRefreshToken(refreshToken);
-        await redis.del(`rt:${decoded.sub}:${decoded.jti}`);
+        tasks.push(redis.del(`rt:${decoded.sub}:${decoded.jti}`));
       } catch {
         // Ignore malformed refresh token on logout
       }
     }
   }
 
-  await recordSecurityEvent({
-    userId,
-    eventType: 'LOGOUT',
-    ipAddress: meta.ipAddress,
-    userAgent: meta.userAgent,
-  });
+  await Promise.all(tasks);
 }
 
 export async function requestPasswordReset(email, meta = {}) {

@@ -6,6 +6,7 @@ import { MESSAGES } from '../../constants/messages.js';
 import { ApiError } from '../../utils/ApiError.js';
 import { sendEmail } from '../../utils/email.js';
 import { recordAuditLog } from '../audit/audit.service.js';
+import { invalidateAuthUserCache } from '../../middlewares/authenticate.middleware.js';
 
 async function invalidateAdminDashboardCache() {
   if (redis.status !== 'ready') return;
@@ -154,7 +155,10 @@ export async function approveApplication(adminUserId, applicationId, { batchName
     return updatedApp;
   });
 
-  await invalidateAdminDashboardCache();
+  await Promise.all([
+    invalidateAdminDashboardCache(),
+    invalidateAuthUserCache(application.mentor.userId),
+  ]);
 
   await sendEmail({
     to: application.mentor.user.email,
@@ -220,7 +224,10 @@ export async function rejectApplication(adminUserId, applicationId, reason) {
     return updatedApp;
   });
 
-  await invalidateAdminDashboardCache();
+  await Promise.all([
+    invalidateAdminDashboardCache(),
+    invalidateAuthUserCache(application.mentor.userId),
+  ]);
   return result;
 }
 

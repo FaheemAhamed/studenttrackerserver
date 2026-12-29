@@ -1,6 +1,9 @@
 import { prisma } from '../../config/prisma.js';
 import { redis } from '../../config/redis.js';
 
+const DASHBOARD_CACHE_TTL_SECONDS = 120;
+const inFlightRequests = new Map();
+
 function getStartDateFromRange(range, startDateStr) {
   if (range === 'custom' && startDateStr) {
     return new Date(startDateStr);
@@ -17,7 +20,6 @@ const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
 function buildTimeSeries(mentors, students) {
   const now = new Date();
 
-  // Weekly (last 7 days)
   const weeklyLabels = [];
   const weeklyMentors = [];
   const weeklyStudents = [];
@@ -30,7 +32,6 @@ function buildTimeSeries(mentors, students) {
     weeklyStudents.push(students.filter((s) => s.createdAt.toISOString().slice(0, 10) <= key).length);
   }
 
-  // Monthly (last 6 months)
   const monthlyLabels = [];
   const monthlyMentorsCum = [];
   const monthlyStudentsCum = [];
@@ -50,7 +51,6 @@ function buildTimeSeries(mentors, students) {
     );
   }
 
-  // Yearly (last 3 years)
   const yearlyLabels = [];
   const yearlyMentors = [];
   const yearlyStudents = [];
@@ -76,34 +76,17 @@ function buildTimeSeries(mentors, students) {
   };
 }
 
-export async function getAdminDashboardAnalytics({ range = '30d', startDate, endDate }) {
-  const cacheKey = `admin:dashboard:v2:${range}:${startDate || ''}:${endDate || ''}`;
-  if (redis.status === 'ready') {
-    const cached = await redis.get(cacheKey);
-    if (cached) return JSON.parse(cached);
-  }
-
+async function computeAdminDashboard({ range, startDate, endDate }) {
   const from = getStartDateFromRange(range, startDate);
   const to = endDate ? new Date(endDate) : new Date();
-  const dateFilter = { gte: from, lte: to };
 
-  const [
-    mentorsInPeriod,
-    studentsInPeriod,
-    allMentors,
-    allStudents,
-    approvedApps,
-    pendingApps,
-    rejectedApps,
-    recentAuditLogs,
-  ] = await Promise.all([
-    prisma.mentorProfile.count({ where: { createdAt: dateFilter } }),
-    prisma.studentProfile.count({ where: { createdAt: dateFilter } }),
+  const [allMentors, allStudents, applications, recentAuditLogs] = await Promise.all([
     prisma.mentorProfile.findMany({ select: { createdAt: true } }),
     prisma.studentProfile.findMany({ select: { createdAt: true } }),
-    prisma.mentorApplication.count({ where: { status: 'APPROVED', submittedAt: dateFilter } }),
-    prisma.mentorApplication.count({ where: { status: 'PENDING', submittedAt: dateFilter } }),
-    prisma.mentorApplication.count({ where: { status: 'REJECTED', submittedAt: dateFilter } }),
+    prisma.mentorApplication.findMany({
+      where: { submittedAt: { gte: from, lte: to } },
+      select: { status: true },
+    }),
     prisma.auditLog.findMany({
       take: 8,
       orderBy: { createdAt: 'desc' },
@@ -111,9 +94,25 @@ export async function getAdminDashboardAnalytics({ range = '30d', startDate, end
     }),
   ]);
 
+  const mentorsInPeriod = allMentors.filter(
+    (m) => m.createdAt >= from && m.createdAt <= to
+  ).length;
+  const studentsInPeriod = allStudents.filter(
+    (s) => s.createdAt >= from && s.createdAt <= to
+  ).length;
+
+  let approvedApps = 0;
+  let pendingApps = 0;
+  let rejectedApps = 0;
+  for (const app of applications) {
+    if (app.status === 'APPROVED') approvedApps += 1;
+    else if (app.status === 'PENDING') pendingApps += 1;
+    else if (app.status === 'REJECTED') rejectedApps += 1;
+  }
+
   const series = buildTimeSeries(allMentors, allStudents);
 
-  const payload = {
+  return {
     range,
     period: { from, to },
     userDistribution: {
@@ -131,10 +130,33 @@ export async function getAdminDashboardAnalytics({ range = '30d', startDate, end
     monthlyBars: series.monthlyBars,
     recentActivity: recentAuditLogs,
   };
+}
+
+export async function getAdminDashboardAnalytics({ range = '30d', startDate, endDate }) {
+  const cacheKey = `admin:dashboard:v2:${range}:${startDate || ''}:${endDate || ''}`;
 
   if (redis.status === 'ready') {
-    await redis.set(cacheKey, JSON.stringify(payload), 'EX', 30);
+    const cached = await redis.get(cacheKey);
+    if (cached) return JSON.parse(cached);
   }
 
-  return payload;
+  if (inFlightRequests.has(cacheKey)) {
+    return inFlightRequests.get(cacheKey);
+  }
+
+  const work = computeAdminDashboard({ range, startDate, endDate })
+    .then(async (payload) => {
+      if (redis.status === 'ready') {
+        await redis
+          .set(cacheKey, JSON.stringify(payload), 'EX', DASHBOARD_CACHE_TTL_SECONDS)
+          .catch(() => {});
+      }
+      return payload;
+    })
+    .finally(() => {
+      inFlightRequests.delete(cacheKey);
+    });
+
+  inFlightRequests.set(cacheKey, work);
+  return work;
 }

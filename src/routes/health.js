@@ -4,23 +4,18 @@ import { HTTP_STATUS } from '../constants/httpStatus.js';
 import { ApiResponse } from '../utils/ApiResponse.js';
 
 export async function healthCheckHandler(_req, res) {
-  let dbStatus = 'disconnected';
-  try {
-    await prisma.$queryRaw`SELECT 1`;
-    dbStatus = 'connected';
-  } catch {
-    dbStatus = 'error';
-  }
+  const [dbResult, redisResult] = await Promise.allSettled([
+    prisma.$queryRaw`SELECT 1`,
+    redis.status === 'ready' ? redis.ping() : Promise.resolve(redis.status),
+  ]);
 
-  let redisStatus = redis.status;
-  if (redis.status === 'ready') {
-    try {
-      await redis.ping();
-      redisStatus = 'connected';
-    } catch {
-      redisStatus = 'error';
-    }
-  }
+  const dbStatus = dbResult.status === 'fulfilled' ? 'connected' : 'error';
+  const redisStatus =
+    redisResult.status === 'fulfilled'
+      ? redisResult.value === 'PONG'
+        ? 'connected'
+        : String(redisResult.value)
+      : 'error';
 
   const healthy = dbStatus === 'connected';
   const payload = {

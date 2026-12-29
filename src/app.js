@@ -25,6 +25,7 @@ export function createApp() {
         return callback(null, allowedOrigins.has(normalized));
       },
       credentials: true,
+      maxAge: 86400,
       methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
       allowedHeaders: ['Content-Type', 'Authorization'],
     })
@@ -42,6 +43,7 @@ export function createApp() {
       windowMs: 15 * 60 * 1000,
       max: 300,
       prefix: 'rl:global:',
+      useRedisStore: false,
     })
   );
 

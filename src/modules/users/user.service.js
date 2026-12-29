@@ -3,6 +3,7 @@ import { HTTP_STATUS } from '../../constants/httpStatus.js';
 import { MESSAGES } from '../../constants/messages.js';
 import { ApiError } from '../../utils/ApiError.js';
 import { recordAuditLog } from '../audit/audit.service.js';
+import { invalidateAuthUserCache } from '../../middlewares/authenticate.middleware.js';
 
 const USER_PUBLIC_SELECT = {
   id: true,
@@ -65,8 +66,8 @@ export async function updateEmail(userId, newEmail) {
     throw new ApiError(HTTP_STATUS.CONFLICT, 'Email address is already in use');
   }
 
-  return prisma.$transaction(async (tx) => {
-    const updated = await tx.user.update({
+  const updated = await prisma.$transaction(async (tx) => {
+    const u = await tx.user.update({
       where: { id: userId },
       data: { email: newEmail },
       select: USER_PUBLIC_SELECT,
@@ -83,8 +84,11 @@ export async function updateEmail(userId, newEmail) {
       tx
     );
 
-    return updated;
+    return u;
   });
+
+  await invalidateAuthUserCache(userId);
+  return updated;
 }
 
 export async function updateMyProfile(userId, { fullName, email }) {
@@ -95,8 +99,8 @@ export async function updateMyProfile(userId, { fullName, email }) {
     }
   }
 
-  return prisma.$transaction(async (tx) => {
-    const updated = await tx.user.update({
+  const updated = await prisma.$transaction(async (tx) => {
+    const u = await tx.user.update({
       where: { id: userId },
       data: {
         ...(fullName ? { fullName } : {}),
@@ -119,8 +123,11 @@ export async function updateMyProfile(userId, { fullName, email }) {
       tx
     );
 
-    return updated;
+    return u;
   });
+
+  await invalidateAuthUserCache(userId);
+  return updated;
 }
 
 export async function updateUserActiveStatus(actorId, targetUserId, isActive) {
@@ -129,8 +136,8 @@ export async function updateUserActiveStatus(actorId, targetUserId, isActive) {
     throw new ApiError(HTTP_STATUS.NOT_FOUND, MESSAGES.NOT_FOUND);
   }
 
-  return prisma.$transaction(async (tx) => {
-    const updated = await tx.user.update({
+  const updated = await prisma.$transaction(async (tx) => {
+    const u = await tx.user.update({
       where: { id: targetUserId },
       data: { isActive },
       select: USER_PUBLIC_SELECT,
@@ -146,6 +153,9 @@ export async function updateUserActiveStatus(actorId, targetUserId, isActive) {
       tx
     );
 
-    return updated;
+    return u;
   });
+
+  await invalidateAuthUserCache(targetUserId);
+  return updated;
 }

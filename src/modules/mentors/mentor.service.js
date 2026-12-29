@@ -1,8 +1,13 @@
 import { prisma } from '../../config/prisma.js';
+import { redis } from '../../config/redis.js';
 import { uploadBufferToCloudinary } from '../../config/cloudinary.js';
 import { HTTP_STATUS } from '../../constants/httpStatus.js';
 import { MESSAGES } from '../../constants/messages.js';
 import { ApiError } from '../../utils/ApiError.js';
+import { invalidateAuthUserCache } from '../../middlewares/authenticate.middleware.js';
+
+const MENTOR_DASHBOARD_TTL_SECONDS = 60;
+const inFlightMentorDashboard = new Map();
 
 const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
@@ -95,7 +100,7 @@ export async function updateMyMentorProfile(userId, payload, files = {}) {
     });
   }
 
-  return prisma.$transaction(async (tx) => {
+  const updated = await prisma.$transaction(async (tx) => {
     if (payload.fullName) {
       await tx.user.update({
         where: { id: userId },
@@ -128,162 +133,189 @@ export async function updateMyMentorProfile(userId, payload, files = {}) {
       },
     });
   });
+
+  await invalidateAuthUserCache(userId);
+  return updated;
 }
 
 export async function getMentorDashboardAnalytics(userId, { range = '30d', startDate, endDate }) {
-  const mentor = await prisma.mentorProfile.findUnique({ where: { userId } });
-  if (!mentor) throw new ApiError(HTTP_STATUS.NOT_FOUND, MESSAGES.NOT_FOUND);
+  const cacheKey = `mentor:dashboard:v1:${userId}:${range}:${startDate || ''}:${endDate || ''}`;
 
-  const now = new Date();
-  const daysMap = { '7d': 7, '30d': 30, '90d': 90 };
-  const from =
-    range === 'custom' && startDate
-      ? new Date(startDate)
-      : new Date(now.getTime() - (daysMap[range] || 30) * 24 * 60 * 60 * 1000);
-  const to = range === 'custom' && endDate ? new Date(endDate) : now;
+  if (redis.status === 'ready') {
+    const cached = await redis.get(cacheKey);
+    if (cached) return JSON.parse(cached);
+  }
 
-  const [associations, learningPaths, tasks, recentActivities] = await Promise.all([
-    prisma.mentorStudentAssociation.findMany({
-      where: { mentorId: mentor.id, status: 'ACTIVE' },
-      include: {
-        student: { include: { user: { select: { isActive: true, fullName: true } } } },
-      },
-    }),
-    prisma.studentLearningPath.findMany({
-      where: { association: { mentorId: mentor.id, status: 'ACTIVE' }, status: { not: 'ARCHIVED' } },
-      select: { status: true, progressPct: true },
-    }),
-    prisma.weeklyTask.findMany({
-      where: {
-        association: { mentorId: mentor.id },
-        isDraft: false,
-        assignedDate: { gte: from, lte: to },
-      },
-      select: { weekNumber: true, status: true, assignedDate: true },
-    }),
-    prisma.academicActivityHistory.findMany({
-      where: { association: { mentorId: mentor.id } },
-      take: 6,
-      orderBy: { occurredAt: 'desc' },
-      include: {
-        association: {
-          include: {
-            student: { include: { user: { select: { fullName: true } } } },
+  if (inFlightMentorDashboard.has(cacheKey)) {
+    return inFlightMentorDashboard.get(cacheKey);
+  }
+
+  const work = (async () => {
+    const mentor = await prisma.mentorProfile.findUnique({ where: { userId } });
+    if (!mentor) throw new ApiError(HTTP_STATUS.NOT_FOUND, MESSAGES.NOT_FOUND);
+
+    const now = new Date();
+    const daysMap = { '7d': 7, '30d': 30, '90d': 90 };
+    const from =
+      range === 'custom' && startDate
+        ? new Date(startDate)
+        : new Date(now.getTime() - (daysMap[range] || 30) * 24 * 60 * 60 * 1000);
+    const to = range === 'custom' && endDate ? new Date(endDate) : now;
+
+    const [associations, learningPaths, tasks, recentActivities] = await Promise.all([
+      prisma.mentorStudentAssociation.findMany({
+        where: { mentorId: mentor.id, status: 'ACTIVE' },
+        include: {
+          student: { include: { user: { select: { isActive: true, fullName: true } } } },
+        },
+      }),
+      prisma.studentLearningPath.findMany({
+        where: { association: { mentorId: mentor.id, status: 'ACTIVE' }, status: { not: 'ARCHIVED' } },
+        select: { status: true, progressPct: true },
+      }),
+      prisma.weeklyTask.findMany({
+        where: {
+          association: { mentorId: mentor.id },
+          isDraft: false,
+          assignedDate: { gte: from, lte: to },
+        },
+        select: { weekNumber: true, status: true, assignedDate: true },
+      }),
+      prisma.academicActivityHistory.findMany({
+        where: { association: { mentorId: mentor.id } },
+        take: 6,
+        orderBy: { occurredAt: 'desc' },
+        include: {
+          association: {
+            include: {
+              student: { include: { user: { select: { fullName: true } } } },
+            },
           },
         },
-      },
-    }),
-  ]);
+      }),
+    ]);
 
-  const activeStudents = associations.filter((a) => a.student.user.isActive).length;
-  const inactiveStudents = associations.length - activeStudents;
+    const activeStudents = associations.filter((a) => a.student.user.isActive).length;
+    const inactiveStudents = associations.length - activeStudents;
 
-  const completedPaths = learningPaths.filter((p) => p.status === 'COMPLETED').length;
-  const inProgressPaths = learningPaths.filter(
-    (p) => p.status === 'ACTIVE' && Number(p.progressPct) > 0
-  ).length;
-  const notStartedPaths = Math.max(
-    0,
-    associations.length - completedPaths - inProgressPaths
-  );
-
-  // Enrollment growth series
-  const weeklyLabels = [];
-  const weeklyValues = [];
-  for (let i = 6; i >= 0; i -= 1) {
-    const d = new Date(now);
-    d.setDate(now.getDate() - i);
-    const key = d.toISOString().slice(0, 10);
-    weeklyLabels.push(DAY_NAMES[d.getDay()]);
-    weeklyValues.push(
-      associations.filter((a) => a.associatedAt.toISOString().slice(0, 10) <= key).length
-    );
-  }
-
-  const monthlyLabels = [];
-  const monthlyValues = [];
-  for (let i = 5; i >= 0; i -= 1) {
-    const nextMonth = new Date(now.getFullYear(), now.getMonth() - i + 1, 1);
-    const labelDate = new Date(now.getFullYear(), now.getMonth() - i, 1);
-    monthlyLabels.push(MONTH_NAMES[labelDate.getMonth()]);
-    monthlyValues.push(associations.filter((a) => a.associatedAt < nextMonth).length);
-  }
-
-  const yearlyLabels = [];
-  const yearlyValues = [];
-  for (let i = 2; i >= 0; i -= 1) {
-    const yr = now.getFullYear() - i;
-    const endOfYr = new Date(yr + 1, 0, 1);
-    yearlyLabels.push(String(yr));
-    yearlyValues.push(associations.filter((a) => a.associatedAt < endOfYr).length);
-  }
-
-  // Task analytics grouped by week (W1..W4) and month
-  const weekBuckets = [1, 2, 3, 4];
-  const weekAssigned = weekBuckets.map(
-    (wk) => tasks.filter((t) => t.weekNumber === wk).length
-  );
-  const weekCompleted = weekBuckets.map(
-    (wk) => tasks.filter((t) => t.weekNumber === wk && t.status === 'COMPLETED').length
-  );
-  const weekPending = weekBuckets.map(
-    (wk) => tasks.filter((t) => t.weekNumber === wk && t.status !== 'COMPLETED').length
-  );
-
-  const monthTaskLabels = monthlyLabels.slice(-4);
-  const monthTaskStarts = [3, 2, 1, 0].map(
-    (i) => new Date(now.getFullYear(), now.getMonth() - i, 1)
-  );
-  const monthAssigned = monthTaskStarts.map((start, idx) => {
-    const end =
-      idx < monthTaskStarts.length - 1
-        ? monthTaskStarts[idx + 1]
-        : new Date(now.getFullYear(), now.getMonth() + 1, 1);
-    return tasks.filter((t) => t.assignedDate >= start && t.assignedDate < end).length;
-  });
-  const monthCompleted = monthTaskStarts.map((start, idx) => {
-    const end =
-      idx < monthTaskStarts.length - 1
-        ? monthTaskStarts[idx + 1]
-        : new Date(now.getFullYear(), now.getMonth() + 1, 1);
-    return tasks.filter(
-      (t) => t.assignedDate >= start && t.assignedDate < end && t.status === 'COMPLETED'
+    const completedPaths = learningPaths.filter((p) => p.status === 'COMPLETED').length;
+    const inProgressPaths = learningPaths.filter(
+      (p) => p.status === 'ACTIVE' && Number(p.progressPct) > 0
     ).length;
-  });
-  const monthPending = monthAssigned.map((tot, idx) => Math.max(0, tot - monthCompleted[idx]));
+    const notStartedPaths = Math.max(
+      0,
+      associations.length - completedPaths - inProgressPaths
+    );
 
-  return {
-    active: activeStudents,
-    inactive: inactiveStudents,
-    completed: completedPaths,
-    inProgress: inProgressPaths,
-    notStarted: notStartedPaths,
-    growth: {
-      weekly: { labels: weeklyLabels, values: weeklyValues },
-      monthly: { labels: monthlyLabels, values: monthlyValues },
-      yearly: { labels: yearlyLabels, values: yearlyValues },
-    },
-    tasks: {
-      week: {
-        labels: ['W1', 'W2', 'W3', 'W4'],
-        assigned: weekAssigned,
-        completed: weekCompleted,
-        pending: weekPending,
+    const weeklyLabels = [];
+    const weeklyValues = [];
+    for (let i = 6; i >= 0; i -= 1) {
+      const d = new Date(now);
+      d.setDate(now.getDate() - i);
+      const key = d.toISOString().slice(0, 10);
+      weeklyLabels.push(DAY_NAMES[d.getDay()]);
+      weeklyValues.push(
+        associations.filter((a) => a.associatedAt.toISOString().slice(0, 10) <= key).length
+      );
+    }
+
+    const monthlyLabels = [];
+    const monthlyValues = [];
+    for (let i = 5; i >= 0; i -= 1) {
+      const nextMonth = new Date(now.getFullYear(), now.getMonth() - i + 1, 1);
+      const labelDate = new Date(now.getFullYear(), now.getMonth() - i, 1);
+      monthlyLabels.push(MONTH_NAMES[labelDate.getMonth()]);
+      monthlyValues.push(associations.filter((a) => a.associatedAt < nextMonth).length);
+    }
+
+    const yearlyLabels = [];
+    const yearlyValues = [];
+    for (let i = 2; i >= 0; i -= 1) {
+      const yr = now.getFullYear() - i;
+      const endOfYr = new Date(yr + 1, 0, 1);
+      yearlyLabels.push(String(yr));
+      yearlyValues.push(associations.filter((a) => a.associatedAt < endOfYr).length);
+    }
+
+    const weekBuckets = [1, 2, 3, 4];
+    const weekAssigned = weekBuckets.map(
+      (wk) => tasks.filter((t) => t.weekNumber === wk).length
+    );
+    const weekCompleted = weekBuckets.map(
+      (wk) => tasks.filter((t) => t.weekNumber === wk && t.status === 'COMPLETED').length
+    );
+    const weekPending = weekBuckets.map(
+      (wk) => tasks.filter((t) => t.weekNumber === wk && t.status !== 'COMPLETED').length
+    );
+
+    const monthTaskLabels = monthlyLabels.slice(-4);
+    const monthTaskStarts = [3, 2, 1, 0].map(
+      (i) => new Date(now.getFullYear(), now.getMonth() - i, 1)
+    );
+    const monthAssigned = monthTaskStarts.map((start, idx) => {
+      const end =
+        idx < monthTaskStarts.length - 1
+          ? monthTaskStarts[idx + 1]
+          : new Date(now.getFullYear(), now.getMonth() + 1, 1);
+      return tasks.filter((t) => t.assignedDate >= start && t.assignedDate < end).length;
+    });
+    const monthCompleted = monthTaskStarts.map((start, idx) => {
+      const end =
+        idx < monthTaskStarts.length - 1
+          ? monthTaskStarts[idx + 1]
+          : new Date(now.getFullYear(), now.getMonth() + 1, 1);
+      return tasks.filter(
+        (t) => t.assignedDate >= start && t.assignedDate < end && t.status === 'COMPLETED'
+      ).length;
+    });
+    const monthPending = monthAssigned.map((tot, idx) => Math.max(0, tot - monthCompleted[idx]));
+
+    const result = {
+      active: activeStudents,
+      inactive: inactiveStudents,
+      completed: completedPaths,
+      inProgress: inProgressPaths,
+      notStarted: notStartedPaths,
+      growth: {
+        weekly: { labels: weeklyLabels, values: weeklyValues },
+        monthly: { labels: monthlyLabels, values: monthlyValues },
+        yearly: { labels: yearlyLabels, values: yearlyValues },
       },
-      month: {
-        labels: monthTaskLabels,
-        assigned: monthAssigned,
-        completed: monthCompleted,
-        pending: monthPending,
+      tasks: {
+        week: {
+          labels: ['W1', 'W2', 'W3', 'W4'],
+          assigned: weekAssigned,
+          completed: weekCompleted,
+          pending: weekPending,
+        },
+        month: {
+          labels: monthTaskLabels,
+          assigned: monthAssigned,
+          completed: monthCompleted,
+          pending: monthPending,
+        },
       },
-    },
-    activityEvents: recentActivities.map((ev) => ({
-      id: ev.id,
-      activityType: ev.activityType,
-      title: `${ev.title} (${ev.association.student.user.fullName})`,
-      occurredAt: ev.occurredAt,
-    })),
-  };
+      activityEvents: recentActivities.map((ev) => ({
+        id: ev.id,
+        activityType: ev.activityType,
+        title: `${ev.title} (${ev.association.student.user.fullName})`,
+        occurredAt: ev.occurredAt,
+      })),
+    };
+
+    if (redis.status === 'ready') {
+      await redis
+        .set(cacheKey, JSON.stringify(result), 'EX', MENTOR_DASHBOARD_TTL_SECONDS)
+        .catch(() => {});
+    }
+
+    return result;
+  })().finally(() => {
+    inFlightMentorDashboard.delete(cacheKey);
+  });
+
+  inFlightMentorDashboard.set(cacheKey, work);
+  return work;
 }
 
 export async function getMentorProgressOverview(userId) {
