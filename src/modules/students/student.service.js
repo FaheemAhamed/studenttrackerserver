@@ -141,11 +141,12 @@ export async function bulkImportStudentsForMentor(mentorUserId, studentsList) {
 
 export async function listStudents({ actorUser, page = 1, limit = 20, search, college, status }) {
   if (actorUser.role === ROLES.MENTOR) {
-    const mentor = await prisma.mentorProfile.findUnique({ where: { userId: actorUser.id } });
-    if (!mentor) throw new ApiError(HTTP_STATUS.FORBIDDEN, MESSAGES.FORBIDDEN);
+    // mentorProfile is preloaded by authenticate(), so no extra lookup round trip is needed.
+    const mentorId = actorUser.mentorProfile?.id;
+    if (!mentorId) throw new ApiError(HTTP_STATUS.FORBIDDEN, MESSAGES.FORBIDDEN);
 
     const where = {
-      mentorId: mentor.id,
+      mentorId,
       status: 'ACTIVE',
       student: {
         ...(college ? { college } : {}),
@@ -224,16 +225,19 @@ export async function listStudents({ actorUser, page = 1, limit = 20, search, co
 
 export async function getStudentDetails(actorUser, studentId) {
   if (actorUser.role === ROLES.MENTOR) {
-    const mentor = await prisma.mentorProfile.findUnique({ where: { userId: actorUser.id } });
+    // Use the preloaded mentor id. Refuse outright when it is missing: passing an
+    // undefined mentorId to Prisma would drop the filter and match any association.
+    const mentorId = actorUser.mentorProfile?.id;
+    if (!mentorId) throw new ApiError(HTTP_STATUS.FORBIDDEN, MESSAGES.FORBIDDEN);
     const assoc = await prisma.mentorStudentAssociation.findFirst({
-      where: { mentorId: mentor?.id, studentId, status: 'ACTIVE' },
+      where: { mentorId, studentId, status: 'ACTIVE' },
+      select: { id: true },
     });
     if (!assoc) {
       throw new ApiError(HTTP_STATUS.FORBIDDEN, 'Student is not in your active mentorship cohort');
     }
   } else if (actorUser.role === ROLES.STUDENT) {
-    const self = await prisma.studentProfile.findUnique({ where: { userId: actorUser.id } });
-    if (!self || self.id !== studentId) {
+    if (!actorUser.studentProfile || actorUser.studentProfile.id !== studentId) {
       throw new ApiError(HTTP_STATUS.FORBIDDEN, MESSAGES.FORBIDDEN);
     }
   }
@@ -251,6 +255,12 @@ export async function getStudentDetails(actorUser, studentId) {
               employeeId: true,
               user: { select: { fullName: true, email: true } },
             },
+          },
+          // Most recent learning path per association, so clients don't need a second request.
+          learningPaths: {
+            orderBy: { createdAt: 'desc' },
+            take: 1,
+            select: { id: true, templateId: true, name: true },
           },
         },
       },
@@ -313,18 +323,25 @@ export async function updatePermittedStudentProfile(userId, payload, photoFile =
 }
 
 export async function mentorUpdateStudent(actorUser, studentId, payload) {
-  const mentor = await prisma.mentorProfile.findUnique({ where: { userId: actorUser.id } });
-  const assoc = await prisma.mentorStudentAssociation.findFirst({
-    where: { mentorId: mentor?.id, studentId, status: 'ACTIVE' },
-  });
-  if (!assoc) {
+  const mentorId = actorUser.mentorProfile?.id;
+  if (!mentorId) {
     throw new ApiError(HTTP_STATUS.FORBIDDEN, 'Student is not actively associated with you');
   }
 
-  const existing = await prisma.studentProfile.findUnique({
-    where: { id: studentId },
-    include: { user: true },
-  });
+  // The association check and the student load are independent, so run them concurrently.
+  const [assoc, existing] = await Promise.all([
+    prisma.mentorStudentAssociation.findFirst({
+      where: { mentorId, studentId, status: 'ACTIVE' },
+      select: { id: true },
+    }),
+    prisma.studentProfile.findUnique({
+      where: { id: studentId },
+      include: { user: true },
+    }),
+  ]);
+  if (!assoc) {
+    throw new ApiError(HTTP_STATUS.FORBIDDEN, 'Student is not actively associated with you');
+  }
   if (!existing) throw new ApiError(HTTP_STATUS.NOT_FOUND, MESSAGES.NOT_FOUND);
 
   return prisma.$transaction(async (tx) => {

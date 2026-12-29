@@ -1,4 +1,5 @@
 import express from 'express';
+import compression from 'compression';
 import cors from 'cors';
 import helmet from 'helmet';
 import { env } from './config/env.js';
@@ -17,6 +18,8 @@ export function createApp() {
   app.set('trust proxy', 1);
 
   app.use(helmet());
+  // Gzip/deflate JSON responses (list and dashboard payloads are large and compress well).
+  app.use(compression());
   app.use(
     cors({
       origin(origin, callback) {
